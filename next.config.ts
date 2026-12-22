@@ -1,9 +1,16 @@
 import type { NextConfig } from "next";
 
+const BASE_PATH = "/scrabble-solver";
+
 const nextConfig: NextConfig = {
-  /* config options here */
-  cacheComponents: true,
-  partialPrefetching: true,
+  output: "export",
+  basePath: BASE_PATH,
+  images: {
+    unoptimized: true,
+  },
+  env: {
+    NEXT_PUBLIC_BASE_PATH: BASE_PATH,
+  },
   turbopack: {
     rules: {
       "*.css": {

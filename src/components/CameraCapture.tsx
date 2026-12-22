@@ -1,0 +1,401 @@
+'use client';
+
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Camera, Upload, RotateCcw, Check, X, Loader2 } from 'lucide-react';
+import type { QuadCorners } from '@/lib/vision/homography';
+import {
+  scanBoardFromImage,
+  scanRackFromImage,
+  type BoardScanProgress,
+} from '@/lib/vision/ocr';
+import type { Board, RackTile } from '@/lib/scrabble/types';
+
+interface CameraCaptureProps {
+  mode: 'board' | 'rack';
+  onClose: () => void;
+  onBoardScanned?: (board: Board, stats: { tilesDetected: number; blanksDetected: number }) => void;
+  onRackScanned?: (rack: RackTile[]) => void;
+}
+
+export function CameraCapture({
+  mode,
+  onClose,
+  onBoardScanned,
+  onRackScanned,
+}: CameraCaptureProps) {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const previewContainerRef = useRef<HTMLDivElement | null>(null);
+
+  const [cameraError, setCameraError] = useState<string | null>(null);
+  const [capturedUrl, setCapturedUrl] = useState<string | null>(null);
+  const [imageDims, setImageDims] = useState<{ w: number; h: number } | null>(null);
+  const [imageData, setImageData] = useState<ImageData | null>(null);
+
+  // Normalized corner coordinates [0..1] in image space: TL, TR, BR, BL
+  const [corners, setCorners] = useState<QuadCorners>(() =>
+    mode === 'board'
+      ? [
+          { x: 0.1, y: 0.15 },
+          { x: 0.9, y: 0.15 },
+          { x: 0.9, y: 0.85 },
+          { x: 0.1, y: 0.85 },
+        ]
+      : [
+          { x: 0.08, y: 0.38 },
+          { x: 0.92, y: 0.38 },
+          { x: 0.92, y: 0.62 },
+          { x: 0.08, y: 0.62 },
+        ]
+  );
+  const [draggingIdx, setDraggingIdx] = useState<number | null>(null);
+  const [scanning, setScanning] = useState(false);
+  const [progress, setProgress] = useState<BoardScanProgress | null>(null);
+
+  const stopCamera = useCallback(() => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (capturedUrl) return;
+
+    let cancelled = false;
+    async function startCamera() {
+      try {
+        if (!navigator.mediaDevices?.getUserMedia) {
+          setCameraError('Camera API unavailable. Use the Upload / Native Camera button below.');
+          return;
+        }
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: 'environment' },
+            width: { ideal: 1920 },
+            height: { ideal: 1920 },
+          },
+          audio: false,
+        });
+        if (cancelled) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        streamRef.current = stream;
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+        }
+      } catch {
+        if (!cancelled) {
+          setCameraError(
+            'Could not access live camera. You can still take or upload a photo below.'
+          );
+        }
+      }
+    }
+
+    startCamera();
+    return () => {
+      cancelled = true;
+      stopCamera();
+    };
+  }, [capturedUrl, stopCamera]);
+
+  const loadBitmapToImageData = useCallback((source: HTMLImageElement | HTMLVideoElement, w: number, h: number) => {
+    // Cap max dimension at 1400px for fast mobile processing
+    const maxDim = 1400;
+    const scale = Math.min(1, maxDim / Math.max(w, h));
+    const targetW = Math.round(w * scale);
+    const targetH = Math.round(h * scale);
+
+    const canvas = document.createElement('canvas');
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext('2d')!;
+    ctx.drawImage(source, 0, 0, targetW, targetH);
+
+    const data = ctx.getImageData(0, 0, targetW, targetH);
+    setImageDims({ w: targetW, h: targetH });
+    setImageData(data);
+    setCapturedUrl(canvas.toDataURL('image/jpeg', 0.9));
+
+    // Set sensible initial corners centered on the image
+    if (mode === 'board') {
+      const side = Math.min(targetW, targetH) * 0.78;
+      const x0 = (targetW - side) / 2 / targetW;
+      const x1 = (targetW + side) / 2 / targetW;
+      const y0 = (targetH - side) / 2 / targetH;
+      const y1 = (targetH + side) / 2 / targetH;
+      setCorners([
+        { x: x0, y: y0 },
+        { x: x1, y: y0 },
+        { x: x1, y: y1 },
+        { x: x0, y: y1 },
+      ]);
+    } else {
+      setCorners([
+        { x: 0.08, y: 0.36 },
+        { x: 0.92, y: 0.36 },
+        { x: 0.92, y: 0.64 },
+        { x: 0.08, y: 0.64 },
+      ]);
+    }
+  }, [mode]);
+
+  const handleCaptureFrame = () => {
+    const video = videoRef.current;
+    if (!video || !video.videoWidth) return;
+    loadBitmapToImageData(video, video.videoWidth, video.videoHeight);
+    stopCamera();
+  };
+
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      loadBitmapToImageData(img, img.naturalWidth, img.naturalHeight);
+      URL.revokeObjectURL(url);
+      stopCamera();
+    };
+    img.src = url;
+  };
+
+  const handleRetake = () => {
+    setCapturedUrl(null);
+    setImageData(null);
+    setImageDims(null);
+    setProgress(null);
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (draggingIdx === null || !previewContainerRef.current) return;
+    const rect = previewContainerRef.current.getBoundingClientRect();
+    const nx = Math.max(0.01, Math.min(0.99, (e.clientX - rect.left) / rect.width));
+    const ny = Math.max(0.01, Math.min(0.99, (e.clientY - rect.top) / rect.height));
+    setCorners((prev) => {
+      const next = [...prev] as QuadCorners;
+      next[draggingIdx] = { x: nx, y: ny };
+      return next;
+    });
+  };
+
+  const handleScan = async () => {
+    if (!imageData || !imageDims) return;
+    setScanning(true);
+    try {
+      const pixelQuad: QuadCorners = [
+        { x: corners[0].x * imageDims.w, y: corners[0].y * imageDims.h },
+        { x: corners[1].x * imageDims.w, y: corners[1].y * imageDims.h },
+        { x: corners[2].x * imageDims.w, y: corners[2].y * imageDims.h },
+        { x: corners[3].x * imageDims.w, y: corners[3].y * imageDims.h },
+      ];
+
+      if (mode === 'board' && onBoardScanned) {
+        const result = await scanBoardFromImage(imageData, pixelQuad, setProgress);
+        onBoardScanned(result.board, {
+          tilesDetected: result.tilesDetected,
+          blanksDetected: result.blanksDetected,
+        });
+      } else if (mode === 'rack' && onRackScanned) {
+        const rack = await scanRackFromImage(imageData, pixelQuad, setProgress);
+        onRackScanned(rack);
+      }
+      onClose();
+    } catch (err) {
+      setCameraError(err instanceof Error ? err.message : 'Scan failed');
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex flex-col bg-slate-950 text-white">
+      {/* Header */}
+      <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
+        <div>
+          <h2 className="text-base font-semibold">
+            {mode === 'board' ? 'Scan Scrabble Board' : 'Scan Your Tile Rack'}
+          </h2>
+          <p className="text-xs text-slate-400">
+            {!capturedUrl
+              ? mode === 'board'
+                ? 'Align the 15×15 grid inside the square guide'
+                : 'Center your 7 tiles inside the horizontal bar'
+              : 'Drag the 4 corners to match the outer edges'}
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          className="rounded-lg p-2 text-slate-300 hover:bg-slate-800"
+          aria-label="Close camera"
+        >
+          <X className="h-5 w-5" />
+        </button>
+      </div>
+
+      {/* Main Viewport */}
+      <div className="relative flex flex-1 items-center justify-center overflow-hidden bg-black p-3">
+        {!capturedUrl ? (
+          <div className="relative flex h-full w-full items-center justify-center">
+            {!cameraError ? (
+              <>
+                <video
+                  ref={videoRef}
+                  autoPlay
+                  playsInline
+                  muted
+                  className="max-h-full max-w-full rounded-xl object-contain"
+                />
+                {/* Alignment Guide Overlay */}
+                <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                  {mode === 'board' ? (
+                    <div className="aspect-square w-[80%] max-w-[360px] rounded-lg border-2 border-emerald-400/90 shadow-[0_0_0_9999px_rgba(0,0,0,0.45)]" />
+                  ) : (
+                    <div className="h-24 w-[88%] max-w-[400px] rounded-lg border-2 border-amber-400/90 shadow-[0_0_0_9999px_rgba(0,0,0,0.45)]">
+                      <div className="grid h-full w-full grid-cols-7 divide-x divide-amber-400/40">
+                        {Array.from({ length: 7 }).map((_, idx) => (
+                          <div key={idx} />
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </>
+            ) : (
+              <div className="max-w-sm rounded-xl border border-slate-800 bg-slate-900 p-5 text-center">
+                <p className="text-sm text-slate-300">{cameraError}</p>
+              </div>
+            )}
+          </div>
+        ) : (
+          <div
+            ref={previewContainerRef}
+            onPointerMove={handlePointerMove}
+            onPointerUp={() => setDraggingIdx(null)}
+            onPointerCancel={() => setDraggingIdx(null)}
+            className="relative inline-block max-h-full max-w-full touch-none select-none"
+          >
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src={capturedUrl}
+              alt="Captured"
+              className="block max-h-[70vh] max-w-full rounded-lg object-contain"
+              draggable={false}
+            />
+
+            {/* Quad Overlay SVG */}
+            <svg
+              viewBox="0 0 100 100"
+              preserveAspectRatio="none"
+              className="pointer-events-none absolute inset-0 h-full w-full"
+            >
+              <polygon
+                points={corners.map((c) => `${c.x * 100},${c.y * 100}`).join(' ')}
+                fill="rgba(16, 185, 129, 0.12)"
+                stroke="#34d399"
+                strokeWidth="0.6"
+              />
+            </svg>
+
+            {/* Draggable Corner Handles */}
+            {corners.map((corner, idx) => (
+              <button
+                key={idx}
+                type="button"
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+                  setDraggingIdx(idx);
+                }}
+                style={{
+                  left: `${corner.x * 100}%`,
+                  top: `${corner.y * 100}%`,
+                }}
+                className="absolute -ml-4 -mt-4 flex h-8 w-8 items-center justify-center rounded-full border-2 border-white bg-emerald-500/90 text-[10px] font-bold shadow-lg active:scale-110"
+              >
+                {['TL', 'TR', 'BR', 'BL'][idx]}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Controls */}
+      <div className="border-t border-slate-800 bg-slate-900 px-4 py-4">
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/*"
+          capture="environment"
+          onChange={handleFileChange}
+          className="hidden"
+        />
+
+        {!capturedUrl ? (
+          <div className="flex items-center justify-center gap-4">
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="flex items-center gap-2 rounded-xl border border-slate-700 bg-slate-800 px-4 py-3 text-sm font-medium text-slate-200 hover:bg-slate-700"
+            >
+              <Upload className="h-4 w-4" />
+              Upload / Photo
+            </button>
+            {!cameraError && (
+              <button
+                type="button"
+                onClick={handleCaptureFrame}
+                className="flex items-center gap-2 rounded-xl bg-emerald-500 px-6 py-3 text-sm font-semibold text-slate-950 shadow-lg hover:bg-emerald-400"
+              >
+                <Camera className="h-5 w-5" />
+                Capture
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="flex flex-col gap-3">
+            {scanning && progress && (
+              <div className="flex items-center justify-center gap-2 text-xs text-emerald-300">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                <span>
+                  {progress.stage === 'warping' && 'Rectifying perspective...'}
+                  {progress.stage === 'classifying' && 'Detecting tiles & blanks...'}
+                  {progress.stage === 'ocr' &&
+                    `Reading letters (${progress.done}/${progress.total})...`}
+                </span>
+              </div>
+            )}
+            <div className="flex items-center justify-center gap-3">
+              <button
+                type="button"
+                disabled={scanning}
+                onClick={handleRetake}
+                className="flex items-center gap-2 rounded-xl border border-slate-700 bg-slate-800 px-4 py-3 text-sm font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+              >
+                <RotateCcw className="h-4 w-4" />
+                Retake
+              </button>
+              <button
+                type="button"
+                disabled={scanning}
+                onClick={handleScan}
+                className="flex items-center gap-2 rounded-xl bg-emerald-500 px-6 py-3 text-sm font-semibold text-slate-950 shadow-lg hover:bg-emerald-400 disabled:opacity-50"
+              >
+                {scanning ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Check className="h-4 w-4" />
+                )}
+                {scanning ? 'Scanning...' : 'Scan Tiles'}
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
