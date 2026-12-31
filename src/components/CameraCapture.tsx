@@ -27,6 +27,8 @@ export function CameraCapture({
   const streamRef = useRef<MediaStream | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const previewContainerRef = useRef<HTMLDivElement | null>(null);
+  const sourceCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const loupeCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [capturedUrl, setCapturedUrl] = useState<string | null>(null);
@@ -117,6 +119,7 @@ export function CameraCapture({
     ctx.drawImage(source, 0, 0, targetW, targetH);
 
     const data = ctx.getImageData(0, 0, targetW, targetH);
+    sourceCanvasRef.current = canvas;
     setImageDims({ w: targetW, h: targetH });
     setImageData(data);
     setCapturedUrl(canvas.toDataURL('image/jpeg', 0.9));
@@ -170,7 +173,76 @@ export function CameraCapture({
     setImageDims(null);
     setProgress(null);
     setScanError(null);
+    sourceCanvasRef.current = null;
   };
+
+  // Render 3.5x magnifying loupe whenever dragging a corner handle
+  useEffect(() => {
+    if (draggingIdx === null || !sourceCanvasRef.current || !loupeCanvasRef.current || !imageDims) {
+      return;
+    }
+    const loupe = loupeCanvasRef.current;
+    const ctx = loupe.getContext('2d');
+    if (!ctx) return;
+
+    const loupeSize = 128;
+    const zoom = 3;
+    const srcSpan = loupeSize / zoom;
+    const corner = corners[draggingIdx];
+    const cx = corner.x * imageDims.w;
+    const cy = corner.y * imageDims.h;
+
+    ctx.clearRect(0, 0, loupeSize, loupeSize);
+    ctx.fillStyle = '#020617';
+    ctx.fillRect(0, 0, loupeSize, loupeSize);
+
+    ctx.drawImage(
+      sourceCanvasRef.current,
+      cx - srcSpan / 2,
+      cy - srcSpan / 2,
+      srcSpan,
+      srcSpan,
+      0,
+      0,
+      loupeSize,
+      loupeSize
+    );
+
+    // Draw the two quad edges meeting at this corner inside the loupe
+    const prevIdx = (draggingIdx + 3) % 4;
+    const nextIdx = (draggingIdx + 1) % 4;
+    ctx.strokeStyle = 'rgba(52, 211, 153, 0.85)';
+    ctx.lineWidth = 1.5;
+    for (const neighborIdx of [prevIdx, nextIdx]) {
+      const n = corners[neighborIdx];
+      const dx = (n.x * imageDims.w - cx) * zoom;
+      const dy = (n.y * imageDims.h - cy) * zoom;
+      ctx.beginPath();
+      ctx.moveTo(loupeSize / 2, loupeSize / 2);
+      ctx.lineTo(loupeSize / 2 + dx, loupeSize / 2 + dy);
+      ctx.stroke();
+    }
+
+    // Draw precision crosshair
+    const mid = loupeSize / 2;
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(mid - 16, mid);
+    ctx.lineTo(mid - 4, mid);
+    ctx.moveTo(mid + 4, mid);
+    ctx.lineTo(mid + 16, mid);
+    ctx.moveTo(mid, mid - 16);
+    ctx.lineTo(mid, mid - 4);
+    ctx.moveTo(mid, mid + 4);
+    ctx.lineTo(mid, mid + 16);
+    ctx.stroke();
+
+    ctx.fillStyle = '#34d399';
+    ctx.beginPath();
+    ctx.arc(mid, mid, 2.5, 0, Math.PI * 2);
+    ctx.fill();
+  }, [draggingIdx, corners, imageDims]);
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (draggingIdx === null || !previewContainerRef.current) return;
@@ -345,24 +417,56 @@ export function CameraCapture({
             </svg>
 
             {/* Draggable Corner Handles */}
-            {corners.map((corner, idx) => (
-              <button
-                key={idx}
-                type="button"
-                onPointerDown={(e) => {
-                  e.stopPropagation();
-                  (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-                  setDraggingIdx(idx);
-                }}
-                style={{
-                  left: `${corner.x * 100}%`,
-                  top: `${corner.y * 100}%`,
-                }}
-                className="absolute -ml-4 -mt-4 flex h-8 w-8 items-center justify-center rounded-full border-2 border-white bg-emerald-500/90 text-[10px] font-bold shadow-lg active:scale-110"
+            {corners.map((corner, idx) => {
+              const isDragging = draggingIdx === idx;
+              return (
+                <button
+                  key={idx}
+                  type="button"
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+                    setDraggingIdx(idx);
+                  }}
+                  style={{
+                    left: `${corner.x * 100}%`,
+                    top: `${corner.y * 100}%`,
+                  }}
+                  className={`absolute -ml-4 -mt-4 flex h-8 w-8 items-center justify-center rounded-full border-2 border-white text-[10px] font-bold shadow-lg transition-transform ${
+                    isDragging
+                      ? 'scale-110 bg-emerald-400/20'
+                      : 'bg-emerald-500/85'
+                  }`}
+                >
+                  {isDragging ? (
+                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-300" />
+                  ) : (
+                    ['TL', 'TR', 'BR', 'BL'][idx]
+                  )}
+                </button>
+              );
+            })}
+
+            {/* Magnifying Loupe (positioned away from the dragged corner) */}
+            {draggingIdx !== null && (
+              <div
+                className={`pointer-events-none fixed left-1/2 z-50 -translate-x-1/2 flex flex-col items-center gap-1 ${
+                  corners[draggingIdx].y < 0.4 ? 'bottom-28' : 'top-20'
+                }`}
               >
-                {['TL', 'TR', 'BR', 'BL'][idx]}
-              </button>
-            ))}
+                <div className="overflow-hidden rounded-full border-2 border-emerald-400 bg-slate-950 shadow-2xl ring-2 ring-black/60">
+                  <canvas
+                    ref={loupeCanvasRef}
+                    width={128}
+                    height={128}
+                    className="block h-32 w-32"
+                  />
+                </div>
+                <span className="rounded-full bg-slate-900/90 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-300 shadow">
+                  {['Top-Left', 'Top-Right', 'Bottom-Right', 'Bottom-Left'][draggingIdx]}
+                </span>
+              </div>
+            )}
           </div>
         )}
       </div>
