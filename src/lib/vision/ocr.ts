@@ -4,7 +4,7 @@ import { createWorker, PSM, type Worker as TesseractWorker } from 'tesseract.js'
 import { BOARD_SIZE } from '../scrabble/constants';
 import type { Board, RackTile } from '../scrabble/types';
 import { warpPerspective, type QuadCorners } from './homography';
-import { analyzeTileCell, isCellBonus } from './tileClassifier';
+import { analyzeBoardCells, analyzeTileCell } from './tileClassifier';
 
 let sharedWorkerPromise: Promise<TesseractWorker> | null = null;
 
@@ -52,7 +52,6 @@ export async function scanBoardFromImage(
   onProgress?.({ done: 0, total: 1, stage: 'warping' });
 
   const rectifiedSize = 900; // 60x60 per cell
-  const cellSize = rectifiedSize / BOARD_SIZE;
   const warped = warpPerspective(srcImageData, quadCorners, rectifiedSize, rectifiedSize);
 
   const board: Board = Array.from({ length: BOARD_SIZE }, () =>
@@ -64,17 +63,11 @@ export async function scanBoardFromImage(
 
   onProgress?.({ done: 0, total: BOARD_SIZE * BOARD_SIZE, stage: 'classifying' });
 
+  const classified = analyzeBoardCells(warped);
+
   for (let r = 0; r < BOARD_SIZE; r++) {
     for (let c = 0; c < BOARD_SIZE; c++) {
-      const analyzed = analyzeTileCell(
-        warped,
-        c * cellSize,
-        r * cellSize,
-        cellSize,
-        cellSize,
-        isCellBonus(r, c)
-      );
-
+      const analyzed = classified[r][c];
       if (analyzed.classification === 'BLANK_TILE') {
         board[r][c] = { letter: null, isBlank: true };
         blanksDetected++;
@@ -84,19 +77,17 @@ export async function scanBoardFromImage(
     }
   }
 
+  let lettersRecognized = 0;
   if (ocrQueue.length > 0) {
     const worker = await getOcrWorker();
     for (let i = 0; i < ocrQueue.length; i++) {
       const item = ocrQueue[i];
       onProgress?.({ done: i, total: ocrQueue.length, stage: 'ocr' });
       const { data } = await worker.recognize(item.canvas);
-      const letter = normalizeRecognizedChar(data.text);
+      const letter = data.confidence >= 40 ? normalizeRecognizedChar(data.text) : null;
       if (letter) {
         board[item.row][item.col] = { letter, isBlank: false };
-      } else {
-        // OCR couldn't read a valid letter; leave as unassigned blank or empty?
-        // Mark as empty so user can tap if needed, or if high confidence tile leave blank
-        board[item.row][item.col] = { letter: null, isBlank: false };
+        lettersRecognized++;
       }
     }
     onProgress?.({ done: ocrQueue.length, total: ocrQueue.length, stage: 'ocr' });
@@ -104,7 +95,7 @@ export async function scanBoardFromImage(
 
   return {
     board,
-    tilesDetected: ocrQueue.length + blanksDetected,
+    tilesDetected: lettersRecognized + blanksDetected,
     blanksDetected,
   };
 }
@@ -133,7 +124,7 @@ export async function scanRackFromImage(
       tiles.push({ id: `rack-${Date.now()}-${i}`, letter: '?' });
     } else if (analyzed.classification === 'LETTER_TILE' && analyzed.ocrCanvas) {
       const { data } = await worker.recognize(analyzed.ocrCanvas);
-      const letter = normalizeRecognizedChar(data.text);
+      const letter = data.confidence >= 40 ? normalizeRecognizedChar(data.text) : null;
       if (letter) {
         tiles.push({ id: `rack-${Date.now()}-${i}`, letter });
       }

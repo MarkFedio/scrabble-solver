@@ -2,7 +2,7 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Camera, Upload, RotateCcw, Check, X, Loader2 } from 'lucide-react';
-import type { QuadCorners } from '@/lib/vision/homography';
+import { computeHomographyDstToSrc, type QuadCorners } from '@/lib/vision/homography';
 import {
   scanBoardFromImage,
   scanRackFromImage,
@@ -51,6 +51,7 @@ export function CameraCapture({
   );
   const [draggingIdx, setDraggingIdx] = useState<number | null>(null);
   const [scanning, setScanning] = useState(false);
+  const [scanError, setScanError] = useState<string | null>(null);
   const [progress, setProgress] = useState<BoardScanProgress | null>(null);
 
   const stopCamera = useCallback(() => {
@@ -168,6 +169,7 @@ export function CameraCapture({
     setImageData(null);
     setImageDims(null);
     setProgress(null);
+    setScanError(null);
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -185,6 +187,7 @@ export function CameraCapture({
   const handleScan = async () => {
     if (!imageData || !imageDims) return;
     setScanning(true);
+    setScanError(null);
     try {
       const pixelQuad: QuadCorners = [
         { x: corners[0].x * imageDims.w, y: corners[0].y * imageDims.h },
@@ -205,11 +208,40 @@ export function CameraCapture({
       }
       onClose();
     } catch (err) {
-      setCameraError(err instanceof Error ? err.message : 'Scan failed');
+      setScanError(err instanceof Error ? err.message : 'Scan failed. Please try again.');
     } finally {
       setScanning(false);
     }
   };
+
+  // Compute perspective-accurate grid lines inside the draggable corner quad
+  const gridLines: { x1: number; y1: number; x2: number; y2: number }[] = [];
+  if (capturedUrl) {
+    try {
+      const cols = mode === 'board' ? 15 : 7;
+      const rows = mode === 'board' ? 15 : 1;
+      const H = computeHomographyDstToSrc(cols, rows, corners);
+      const mapPt = (gx: number, gy: number) => {
+        const d = H[6] * gx + H[7] * gy + H[8];
+        return {
+          x: ((H[0] * gx + H[1] * gy + H[2]) / d) * 100,
+          y: ((H[3] * gx + H[4] * gy + H[5]) / d) * 100,
+        };
+      };
+      for (let c = 1; c < cols; c++) {
+        const p1 = mapPt(c, 0);
+        const p2 = mapPt(c, rows);
+        gridLines.push({ x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y });
+      }
+      for (let r = 1; r < rows; r++) {
+        const p1 = mapPt(0, r);
+        const p2 = mapPt(cols, r);
+        gridLines.push({ x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y });
+      }
+    } catch {
+      // Ignore degenerate quads while dragging
+    }
+  }
 
   return (
     <div className="fixed inset-0 z-50 flex flex-col bg-slate-950 text-white">
@@ -287,7 +319,7 @@ export function CameraCapture({
               draggable={false}
             />
 
-            {/* Quad Overlay SVG */}
+            {/* Quad + Perspective Grid Overlay SVG */}
             <svg
               viewBox="0 0 100 100"
               preserveAspectRatio="none"
@@ -295,10 +327,21 @@ export function CameraCapture({
             >
               <polygon
                 points={corners.map((c) => `${c.x * 100},${c.y * 100}`).join(' ')}
-                fill="rgba(16, 185, 129, 0.12)"
+                fill="rgba(16, 185, 129, 0.1)"
                 stroke="#34d399"
                 strokeWidth="0.6"
               />
+              {gridLines.map((line, i) => (
+                <line
+                  key={i}
+                  x1={line.x1}
+                  y1={line.y1}
+                  x2={line.x2}
+                  y2={line.y2}
+                  stroke="rgba(52, 211, 153, 0.5)"
+                  strokeWidth="0.25"
+                />
+              ))}
             </svg>
 
             {/* Draggable Corner Handles */}
@@ -358,6 +401,11 @@ export function CameraCapture({
           </div>
         ) : (
           <div className="flex flex-col gap-3">
+            {scanError && (
+              <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-center text-xs text-rose-300">
+                {scanError}
+              </div>
+            )}
             {scanning && progress && (
               <div className="flex items-center justify-center gap-2 text-xs text-emerald-300">
                 <Loader2 className="h-4 w-4 animate-spin" />
